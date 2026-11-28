@@ -1,0 +1,400 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Luanti（旧 Minetest）サーバの拡張と運用設計</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container">
+      <p class="article-category">技術記事 / Mod・ゲーム運用</p>
+      <h1 class="article-title">Luanti（旧 Minetest）サーバの拡張と運用設計：ContentDB によるゲーム・Mod 導入から安全な更新・自動バックアップまで</h1>
+      <div class="article-meta">
+        <span>環境: Ubuntu 24.04 LTS / Luanti (Minetest) 5.8</span>
+      </div>
+    </div>
+  </header>
+
+  <div class="container layout">
+    <aside class="toc">
+      <h2>目次</h2>
+      <ol>
+        <li><a href="#intro">はじめに（何を作るか）</a></li>
+        <li><a href="#design">構成と設計方針</a></li>
+        <li><a href="#env">前提環境（検証環境）</a></li>
+        <li><a href="#setup">実践手順：構築・導入・設定</a></li>
+        <li><a href="#ops">運用手順の整備</a></li>
+        <li><a href="#troubleshoot">トラブルシューティング</a></li>
+        <li><a href="#conclusion">まとめ</a></li>
+      </ol>
+    </aside>
+
+    <main class="content">
+      <article>
+        <section id="intro">
+          <h2>1. はじめに（何を作るか）</h2>
+          <p>
+            本記事では、オープンソースのボクセルゲームエンジン <strong>Luanti（旧 Minetest）</strong> のマルチプレイサーバを対象に、公式リポジトリである <strong>ContentDB</strong> からゲームおよび Mod を導入して遊びを拡張し、長期的に安定稼働させるための設定・更新・バックアップの運用手順を設計・実践した全過程をまとめる。
+          </p>
+          <h3>ゴール</h3>
+          <ol>
+            <li>標準状態から遊びの幅を広げるため、ContentDB のゲームと実用 Mod をコマンドベースで再現可能に導入する。</li>
+            <li>マルチプレイを想定した権限・保護設定を <code>minetest.conf</code> に体系化する。</li>
+            <li>データ破損を防ぎつつ、障害時や更新失敗時に確実に元へ戻せる自動バックアップ・リストア・更新手順を確立する。</li>
+          </ol>
+        </section>
+
+        <section id="design">
+          <h2>2. 構成と設計方針（「なぜその構成にしたのか」）</h2>
+          <p>
+            単に動かすだけでなく、第三者が運用を引き継げる状態を目指し、以下の3つの観点で構成を選定した。
+          </p>
+
+          <h3>2.1 ゲームと Mod の選定理由</h3>
+          <div class="table-wrapper">
+            <table>
+              <thead>
+                <tr>
+                  <th>種別</th>
+                  <th>採用パッケージ</th>
+                  <th>選定理由</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>ゲーム</strong></td>
+                  <td><strong>Mineclonia</strong></td>
+                  <td>標準の Minetest Game は機能が最小限でマルチプレイの目標を作りにくい。一方、VoxeLibre は高機能だがサーバ負荷が高めである。Mineclonia はサバイバル要素が充実しつつ軽量で安定性が高いため採用した。</td>
+                </tr>
+                <tr>
+                  <td><strong>Mod 1</strong></td>
+                  <td><strong>Areas</strong></td>
+                  <td>マルチプレイでは他プレイヤーの建築物を保護する仕組みが不可欠である。Mineclonia との互換性があり、プレイヤー自身で土地保護ができるため採用した。</td>
+                </tr>
+                <tr>
+                  <td><strong>Mod 2</strong></td>
+                  <td><strong>WorldEdit</strong></td>
+                  <td>管理者によるイベント会場の整備や、荒らし被害・地形バグの修復作業を効率化するために導入した。</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="callout">
+            <p class="callout-title">設計上のポイント（互換性の考慮）</p>
+            <p>
+              ContentDB の Mod には「Minetest Game 専用」のものが多い。ゲームを Mineclonia に変更した場合、依存関係エラーを防ぐため、必ず ContentDB 上で「Mineclonia 対応」または「ゲーム非依存」と明記された Mod を選定する必要がある。
+            </p>
+          </div>
+
+          <h3>2.2 サーバ管理方式の選定理由</h3>
+          <p>
+            <strong>Ubuntu 標準パッケージ（<code>minetest-server</code>）＋ <code>systemd</code> 管理</strong>を採用した。OS 起動時の自動起動、異常終了時の自動再起動、ログの <code>journalctl</code> 一元管理が標準機能だけで完結し、運用トラブルを抑えられるためである。
+          </p>
+
+          <h3>2.3 バックアップ方式の選定理由（停止バックアップの採用）</h3>
+          <p>
+            Luanti のワールドデータ（<code>map.sqlite</code>、<code>players.sqlite</code>、<code>auth.sqlite</code> など）はデフォルトで <strong>SQLite</strong> データベースとして保存される。
+          </p>
+          <ul>
+            <li><strong>稼働中に直接コピーしない理由：</strong>サーバがデータを書き込んでいる最中にファイルをコピーすると、データベースの整合性が崩れ、復元不能な破損ファイルができるリスクがある。</li>
+            <li><strong>採用した方式：</strong>深夜のアクセスが少ない時間帯（毎日 04:00）に <code>systemd</code> でサーバを一時停止し、ワールドと設定ファイルをアーカイブ圧縮した直後に再起動する方式を採用した。停止時間は数十秒で済む一方、データの整合性を確実に保証できる。</li>
+          </ul>
+        </section>
+
+        <section id="env">
+          <h2>3. 前提環境（検証環境）</h2>
+          <p>本手順は以下の環境で動作確認を行っている。</p>
+          <ul>
+            <li><strong>OS:</strong> Ubuntu 24.04 LTS</li>
+            <li><strong>Luanti / Minetest サーバ:</strong> 5.8.0（Ubuntu 標準パッケージ）</li>
+            <li><strong>ネットワーク:</strong> UDP ポート <code>30000</code> をファイアウォールで許可済み</li>
+            <li><strong>設定ファイル:</strong> <code>/etc/minetest/minetest.conf</code></li>
+            <li><strong>データルート:</strong> <code>/var/games/minetest-server/.minetest/</code></li>
+            <li><strong>実行ユーザー:</strong> <code>Debian-minetest</code></li>
+          </ul>
+        </section>
+
+        <section id="setup">
+          <h2>4. 実践手順：構築・ContentDB からの導入・設定</h2>
+
+          <h3>Step 1: 必要なパッケージの導入と初期化</h3>
+          <p>サーバ本体と、ContentDB からのダウンロード・展開に必要なツールを導入する。</p>
+          <pre><code>sudo apt update
+sudo apt install -y minetest-server curl unzip</code></pre>
+
+          <p>導入直後はサービスを一度停止し、ディレクトリ構造を準備する。</p>
+          <pre><code>sudo systemctl stop minetest-server
+sudo -u Debian-minetest mkdir -p /var/games/minetest-server/.minetest/{games,mods,worlds/main_world}</code></pre>
+
+          <h3>Step 2: ContentDB からのゲームと Mod の導入</h3>
+          <p>再現性を高めるため、ContentDB のパッケージダウンロード機能を用いて CLI から取得・展開する。</p>
+
+          <h4>1. ゲーム「Mineclonia」の導入</h4>
+          <pre><code>cd /tmp
+curl -L -o mineclonia.zip "https://content.luanti.org/packages/ryvnf/mineclonia/download/"
+sudo -u Debian-minetest unzip -q mineclonia.zip -d /var/games/minetest-server/.minetest/games/
+rm mineclonia.zip</code></pre>
+          <p>
+            展開後のフォルダ名が <code>/var/games/minetest-server/.minetest/games/mineclonia</code> になっていることを確認する（バージョン番号等がついている場合は <code>mv</code> で <code>mineclonia</code> に統一する）。
+          </p>
+
+          <h4>2. Mod「Areas」と「WorldEdit」の導入</h4>
+          <pre><code>cd /tmp
+# Areas（土地保護）
+curl -L -o areas.zip "https://content.luanti.org/packages/ShadowNinja/areas/download/"
+sudo -u Debian-minetest unzip -q areas.zip -d /var/games/minetest-server/.minetest/mods/
+
+# WorldEdit（管理者用編集ツール）
+curl -L -o worldedit.zip "https://content.luanti.org/packages/sfan5/worldedit/download/"
+sudo -u Debian-minetest unzip -q worldedit.zip -d /var/games/minetest-server/.minetest/mods/
+
+rm areas.zip worldedit.zip</code></pre>
+
+          <h4>3. ワールド設定ファイル（<code>world.mt</code>）でゲームと Mod を有効化</h4>
+          <p>どのワールドでどのゲームと Mod を使うかを <code>world.mt</code> に明示的に記述する。</p>
+          <pre><code>sudo -u Debian-minetest tee /var/games/minetest-server/.minetest/worlds/main_world/world.mt > /dev/null << 'EOF'
+gameid = mineclonia
+backend = sqlite3
+player_backend = sqlite3
+auth_backend = sqlite3
+mod_storage_backend = sqlite3
+
+# Modの有効化設定
+load_mod_areas = true
+load_mod_worldedit = true
+load_mod_worldedit_commands = true
+load_mod_worldedit_shortcommands = true
+EOF</code></pre>
+          <div class="callout">
+            <p class="callout-title">補足</p>
+            <p>
+              <code>worldedit</code> は複数のサブ Mod を含む <strong>Modpack</strong> 形式である。必要な機能（コマンド群など）だけを有効化することで、不要な機能によるメモリ消費を抑えている。
+            </p>
+          </div>
+
+          <h3>Step 3: サーバ設定（<code>minetest.conf</code>）のチューニング</h3>
+          <p><code>/etc/minetest/minetest.conf</code> を編集し、マルチプレイ運用に適したルールと Mod の挙動を定義する。</p>
+          <pre><code>sudo tee /etc/minetest/minetest.conf > /dev/null << 'EOF'
+# --- 基本情報 ---
+server_name = My Luanti Mineclonia Server
+server_description = Mineclonia + Areas 運用検証サーバ
+port = 30000
+server_announce = false
+
+# --- 負荷・人数制限 ---
+max_users = 10
+dedicated_server_step = 0.09
+
+# --- ゲームプレイ・権限設定 ---
+default_privs = interact, shout
+enable_pvp = false
+enable_damage = true
+creative_mode = false
+
+# --- 管理者設定 ---
+name = admin_user
+
+# --- Mod固有設定（Areas） ---
+areas.self_protection = true
+areas.self_protection_max_areas = 5
+areas.self_protection_max_size = (64, 128, 64)
+EOF</code></pre>
+          <ul>
+            <li><code>server_announce = false</code>：公開サーバリストへの掲載を止め、無差別な接続や荒らしを防ぐ。</li>
+            <li><code>areas.self_protection_max_size</code>：保護範囲に上限を設け、1人のプレイヤーが広大な土地を占有するトラブルを未然に防ぐ。</li>
+          </ul>
+
+          <h3>Step 4: systemd サービス設定の調整と起動確認</h3>
+          <p>作成した <code>main_world</code> を確実に読み込むよう、systemd のオーバーライド設定を追加する。</p>
+          <pre><code>sudo mkdir -p /etc/systemd/system/minetest-server.service.d
+sudo tee /etc/systemd/system/minetest-server.service.d/override.conf > /dev/null << 'EOF'
+[Service]
+ExecStart=
+ExecStart=/usr/lib/minetest/minetestserver --config /etc/minetest/minetest.conf --world /var/games/minetest-server/.minetest/worlds/main_world --logfile /var/log/minetest/minetest.log
+EOF</code></pre>
+          <p>設定を反映して起動し、ログにエラーが出ていないか確認する。</p>
+          <pre><code>sudo systemctl daemon-reload
+sudo systemctl enable --now minetest-server
+sudo systemctl status minetest-server
+sudo tail -n 50 /var/log/minetest/minetest.log</code></pre>
+          <p>起動後のログで以下のように待ち受け状態が確認でき、クライアントから接続後にチャットで <code>/mods</code> を実行して <code>areas</code> および <code>worldedit</code> が読み込まれていること、さらに <code>/protect</code> コマンドで土地保護が機能することを確認した。</p>
+          <pre><code>ACTION[Main]:         .__               __                   __
+ACTION[Main]:   _____ |__| ____   _____/  |_  ____   _______/  |_
+ACTION[Main]: Server for gameid="mineclonia" listening on 0.0.0.0:30000.</code></pre>
+        </section>
+
+        <section id="ops">
+          <h2>5. 運用手順の整備（バックアップ・リストア・更新）</h2>
+          <p>サーバは構築して終わりではなく、「壊れたときに戻せること」「安全にアップデートできること」が運用上もっとも重要である。</p>
+
+          <h3>5.1 自動バックアップの実装と世代管理</h3>
+          <ul>
+            <li><strong>対象：</strong>ワールドデータ、Mod、ゲーム、および <code>/etc/minetest/minetest.conf</code></li>
+            <li><strong>整合性担保：</strong>サーバ停止 → 圧縮 → 即時起動</li>
+            <li><strong>世代管理：</strong>ディスク容量圧迫を防ぐため、7日以上前のバックアップは自動削除</li>
+          </ul>
+
+          <pre><code>sudo mkdir -p /var/backups/luanti
+
+sudo tee /usr/local/sbin/backup_luanti.sh > /dev/null << 'EOF'
+#!/bin/bash
+set -euo pipefail
+
+BACKUP_DIR="/var/backups/luanti"
+DATA_DIR="/var/games/minetest-server/.minetest"
+CONF_FILE="/etc/minetest/minetest.conf"
+RETENTION_DAYS=7
+TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
+ARCHIVE_PATH="${BACKUP_DIR}/luanti_backup_${TIMESTAMP}.tar.gz"
+
+echo "[$(date)] Backup started."
+
+# 1. SQLite破損防止のためサーバを一時停止
+systemctl stop minetest-server
+
+# 異常終了しても必ずサーバを再起動させるためのtrap設定
+trap 'systemctl start minetest-server' EXIT
+
+# 2. データと設定ファイルをアーカイブ
+tar -czf "${ARCHIVE_PATH}" -C / \
+    "var/games/minetest-server/.minetest/worlds/main_world" \
+    "var/games/minetest-server/.minetest/mods" \
+    "var/games/minetest-server/.minetest/games" \
+    "etc/minetest/minetest.conf"
+
+# 3. サーバ再起動（trap解除後に明示実行）
+trap - EXIT
+systemctl start minetest-server
+
+# 4. 世代管理（指定日数より古いバックアップを削除）
+find "${BACKUP_DIR}" -type f -name "luanti_backup_*.tar.gz" -mtime +"${RETENTION_DAYS}" -delete
+
+echo "[$(date)] Backup completed: ${ARCHIVE_PATH}"
+EOF
+
+sudo chmod 700 /usr/local/sbin/backup_luanti.sh</code></pre>
+
+          <div class="callout">
+            <p class="callout-title">実装上の工夫（<code>trap</code> の利用）</p>
+            <p>
+              <code>tar</code> コマンドがディスク容量不足などで途中失敗した場合でも、<code>trap 'systemctl start minetest-server' EXIT</code> によりサーバが停止したまま放置される事態を防いでいる。
+            </p>
+          </div>
+
+          <h4>手動実行テストと cron による定期実行設定</h4>
+          <pre><code>sudo /usr/local/sbin/backup_luanti.sh
+ls -lh /var/backups/luanti/</code></pre>
+          <p>問題なくアーカイブが生成されることを確認したら、毎日 04:00 に自動実行されるよう <code>cron</code> に登録する。</p>
+          <pre><code>sudo tee /etc/cron.d/luanti-backup > /dev/null << 'EOF'
+0 4 * * * root /usr/local/sbin/backup_luanti.sh >> /var/log/minetest/backup.log 2>&1
+EOF</code></pre>
+
+          <h3>5.2 リストア（復元）手順と検証</h3>
+          <p>バックアップは実際に復元できることを確認して初めて意味を持つ。障害時や誤操作時の復元手順を以下に固定化した。</p>
+          <pre><code>TARGET_BACKUP="/var/backups/luanti/luanti_backup_YYYYMMDD_HHMMSS.tar.gz"
+
+# 1. サーバを停止
+sudo systemctl stop minetest-server
+
+# 2. 現在のワールドを念のため退避
+sudo mv /var/games/minetest-server/.minetest/worlds/main_world \
+        /var/games/minetest-server/.minetest/worlds/main_world_old_$(date +%Y%m%d_%H%M%S)
+
+# 3. バックアップからルート基準で展開・復元
+sudo tar -xzf "${TARGET_BACKUP}" -C /
+
+# 4. 所有権を正しく戻す
+sudo chown -R Debian-minetest:Debian-minetest /var/games/minetest-server/.minetest
+
+# 5. サーバ起動とログ確認
+sudo systemctl start minetest-server
+sudo tail -n 30 /var/log/minetest/minetest.log</code></pre>
+          <p>
+            実際にワールド内でブロックを設置・破壊した状態でリストア手順を実行し、バックアップ取得時点の地形と設定へ完全にロールバックできることを確認した。
+          </p>
+
+          <h3>5.3 Mod・ゲームの安全な更新手順</h3>
+          <p>Mod やゲームの更新では互換性破壊によってサーバが起動しなくなることがあるため、切り戻し可能な更新フローを標準手順とした。</p>
+          <ol>
+            <li>
+              <strong>事前バックアップの取得</strong>
+              <pre><code>sudo /usr/local/sbin/backup_luanti.sh</code></pre>
+            </li>
+            <li>
+              <strong>サーバの停止</strong>
+              <pre><code>sudo systemctl stop minetest-server</code></pre>
+            </li>
+            <li>
+              <strong>旧バージョンの退避と新バージョンの配置（例：<code>areas</code> を更新する場合）</strong>
+              <p>上書き展開すると不要な旧ファイルが残ってバグの原因になるため、必ず旧フォルダを退避してから新規展開する。</p>
+              <pre><code>sudo mv /var/games/minetest-server/.minetest/mods/areas /tmp/areas_prev
+curl -L -o /tmp/areas_new.zip "https://content.luanti.org/packages/ShadowNinja/areas/download/"
+sudo -u Debian-minetest unzip -q /tmp/areas_new.zip -d /var/games/minetest-server/.minetest/mods/</code></pre>
+            </li>
+            <li>
+              <strong>起動とエラーログの監視</strong>
+              <pre><code>sudo systemctl start minetest-server
+sudo tail -n 50 /var/log/minetest/minetest.log</code></pre>
+            </li>
+            <li>
+              <strong>異常時のロールバック（切り戻し）</strong>
+              <pre><code>sudo systemctl stop minetest-server
+sudo rm -rf /var/games/minetest-server/.minetest/mods/areas
+sudo mv /tmp/areas_prev /var/games/minetest-server/.minetest/mods/areas
+sudo systemctl start minetest-server</code></pre>
+            </li>
+            <li>
+              <strong>後片付け</strong>
+              <p>正常稼働が確認できたら、<code>/tmp/areas_prev</code> と <code>/tmp/areas_new.zip</code> を削除する。</p>
+            </li>
+          </ol>
+        </section>
+
+        <section id="troubleshoot">
+          <h2>6. トラブルシューティング（実践時の注意点）</h2>
+          <dl class="trouble-list">
+            <dt>Mod の依存関係エラーで起動しない（<code>Unsatisfied dependencies</code>）</dt>
+            <dd>
+              <strong>原因：</strong>導入した Mod が別の前提 Mod を必要としている、または <code>world.mt</code> で有効化し忘れている。<br>
+              <strong>対処：</strong><code>/var/log/minetest/minetest.log</code> で不足している Mod 名を確認し、ContentDB から追加導入して <code>world.mt</code> に <code>load_mod_<名前> = true</code> を追記する。
+            </dd>
+
+            <dt>権限エラーでワールドや Mod が読み込めない（<code>Permission denied</code>）</dt>
+            <dd>
+              <strong>原因：</strong><code>root</code> ユーザーのまま <code>unzip</code> を行い、ファイルの所有者が <code>root</code> になっている。<br>
+              <strong>対処：</strong><code>sudo chown -R Debian-minetest:Debian-minetest /var/games/minetest-server/.minetest</code> で所有権を修正する。
+            </dd>
+
+            <dt>外部から接続できない（タイムアウトする）</dt>
+            <dd>
+              <strong>原因：</strong>ファイアウォールで TCP ではなく <strong>UDP 30000</strong> が開いていない（Luanti の通信は UDP を使用する）。<br>
+              <strong>対処：</strong><code>sudo ufw allow 30000/udp</code> および利用しているクラウド基盤のセキュリティ設定を確認する。
+            </dd>
+          </dl>
+        </section>
+
+        <section id="conclusion">
+          <h2>7. まとめ</h2>
+          <p>
+            本実践では、Luanti サーバへ ContentDB からゲーム（Mineclonia）と実用 Mod（Areas, WorldEdit）を導入し、設定の体系化と運用手順の整備を行った。SQLite の破損リスクを避けるための「停止バックアップ＋ <code>trap</code> による安全な再起動制御」、および更新失敗時に即座に切り戻せる「旧フォルダ退避による更新フロー」を設計・検証したことで、第三者が同じ環境を再現し、安全に継続運用できる状態を実現できた。
+          </p>
+          <h3>今後の発展方向</h3>
+          <ul>
+            <li>バックアップファイルを別ストレージ（クラウドストレージや別サーバへ <code>rsync</code> / <code>rclone</code>）に自動転送し、サーバ本体の障害にも備える。</li>
+            <li>ContentDB の更新チェックを自動化し、新バージョンが公開された際に Discord 等の Webhook へ通知する仕組みを追加する。</li>
+          </ul>
+        </section>
+      </article>
+    </main>
+  </div>
+
+  <footer class="site-footer">
+    <div class="container">
+      <p>Luanti Server Operations Guide</p>
+    </div>
+  </footer>
+</body>
+</html>
