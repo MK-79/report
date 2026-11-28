@@ -26,7 +26,7 @@
         <li><a href="#env">前提環境（検証環境）</a></li>
         <li><a href="#setup">実践手順：構築・導入・設定</a></li>
         <li><a href="#ops">運用手順の整備</a></li>
-        <li><a href="#troubleshoot">トラブルシューティング</a></li>
+        <li><a href="#troubleshoot">トラブルシューティング（実体験と反映）</a></li>
         <li><a href="#conclusion">まとめ</a></li>
       </ol>
     </aside>
@@ -354,32 +354,56 @@ sudo systemctl start minetest-server</code></pre>
         </section>
 
         <section id="troubleshoot">
-          <h2>6. トラブルシューティング（実践時の注意点）</h2>
+          <h2>6. トラブルシューティング（相互検証で遭遇した実トラブルと記事への反映）</h2>
+          <p>
+            本手順は自身の環境での動作確認にとどまらず、相互にサーバへの外部接続テストおよび手順書の再現検証を行った。その過程で実際に詰まったトラブルと、原因究明をもとに本記事の手順へ反映した改善点を記録する。
+          </p>
+
           <dl class="trouble-list">
-            <dt>Mod の依存関係エラーで起動しない（<code>Unsatisfied dependencies</code>）</dt>
+            <dt>1. 相互接続テストで相手から繋がらない（TCP / UDP の取り違え）</dt>
             <dd>
-              <strong>原因：</strong>導入した Mod が別の前提 Mod を必要としている、または <code>world.mt</code> で有効化し忘れている。<br>
-              <strong>対処：</strong><code>/var/log/minetest/minetest.log</code> で不足している Mod 名を確認し、ContentDB から追加導入して <code>world.mt</code> に <code>load_mod_<名前> = true</code> を追記する。
+              <strong>起きた事象：</strong>ローカル環境からの疎通は確認できていたが、相互テストで外部のクライアントから接続しようとするとタイムアウトしてログインできなかった。<br>
+              <strong>原因：</strong>ファイアウォール設定時に、一般的な Web サーバと同じ感覚で <code>TCP 30000</code> を許可しており、Luanti が使用する <strong>UDP 30000</strong> が閉じたままになっていた。<br>
+              <strong>記事への反映：</strong>3節の前提環境に「UDP ポート 30000 を許可」と明記し、初回構築時にプロトコルを見落とさない構成へ改めた（対処コマンド：<code>sudo ufw allow 30000/udp</code>）。
             </dd>
 
-            <dt>権限エラーでワールドや Mod が読み込めない（<code>Permission denied</code>）</dt>
+            <dt>2. 再現検証でサービスが起動しない（パス違いとフォルダ名のズレ）</dt>
             <dd>
-              <strong>原因：</strong><code>root</code> ユーザーのまま <code>unzip</code> を行い、ファイルの所有者が <code>root</code> になっている。<br>
-              <strong>対処：</strong><code>sudo chown -R Debian-minetest:Debian-minetest /var/games/minetest-server/.minetest</code> で所有権を修正する。
+              <strong>起きた事象：</strong>手順に沿って別環境で再現を試みた際、<code>systemctl start minetest-server</code> が失敗したり、<code>mineclonia</code> ゲームが見つからないエラーが発生したりした。<br>
+              <strong>原因：</strong>OS やパッケージの違いによって実行バイナリの配置先が <code>/usr/lib/minetest/minetestserver</code> ではなく <code>/usr/games/minetestserver</code> になっていたこと、および ZIP 展開後のディレクトリ名にバージョン番号が付与されたままになっていたことが原因だった。<br>
+              <strong>記事への反映：</strong>Step 2 に展開後のフォルダ名を <code>mineclonia</code> へ統一する確認工程を追記し、Step 4 でも環境ごとのパス差異を前提に <code>which minetestserver</code> で実パスを確認してから <code>override.conf</code> を記述する手順とした。
             </dd>
 
-            <dt>外部から接続できない（タイムアウトする）</dt>
+            <dt>3. 相互プレイで土地保護コマンドが使えない（Mod 設定の試行錯誤）</dt>
             <dd>
-              <strong>原因：</strong>ファイアウォールで TCP ではなく <strong>UDP 30000</strong> が開いていない（Luanti の通信は UDP を使用する）。<br>
-              <strong>対処：</strong><code>sudo ufw allow 30000/udp</code> および利用しているクラウド基盤のセキュリティ設定を確認する。
+              <strong>起きた事象：</strong>Areas Mod を導入し <code>/mods</code> での読み込みも確認できたが、相互テスト時に一般プレイヤー側で <code>/protect</code> を実行すると権限不足エラーとなり保護できなかった。<br>
+              <strong>原因：</strong>初期設定のままではプレイヤー自身による保護機能が無効になっており、さらに保護数や範囲の上限も未設定だった。<br>
+              <strong>記事への反映：</strong>Step 3 の <code>minetest.conf</code> に <code>areas.self_protection = true</code> に加え、占有トラブルを防ぐための上限設定（<code>areas.self_protection_max_areas</code> / <code>areas.self_protection_max_size</code>）をあらかじめ組み込んだテンプレートへ更新した。
+            </dd>
+
+            <dt>4. Mod 追加後に読み込みエラーが出る（所有権ミスと依存関係不足）</dt>
+            <dd>
+              <strong>起きた事象：</strong>Mod の追加・更新作業を試した際に、<code>Permission denied</code> や <code>Unsatisfied dependencies</code> が出てサーバが起動しなくなった。<br>
+              <strong>原因：</strong><code>root</code> ユーザーのまま <code>unzip</code> を実行してしまい実行ユーザー（<code>Debian-minetest</code>）から読み込めなくなったこと、および Modpack 内のサブ Mod の有効化指定が <code>world.mt</code> から漏れていたことが原因だった。<br>
+              <strong>記事への反映：</strong>記事内の展開・ファイル作成コマンドをすべて <code>sudo -u Debian-minetest</code> 経由に統一し、リストア手順にも <code>chown -R</code> による所有権復旧ステップを必須工程として組み込んだ。依存関係エラーが出た場合は <code>/var/log/minetest/minetest.log</code> で不足 Mod を特定し、<code>world.mt</code> に <code>load_mod_<名前> = true</code> を追記する運用とした。
             </dd>
           </dl>
+
+          <div class="callout">
+            <p class="callout-title">相互検証を通じて得られた知見</p>
+            <p>
+              自分一人の環境では無意識に補完していた前提（ポートのプロトコル、ディレクトリの所有権、一般プレイヤー視点での権限挙動など）が、第三者との相互検証によって明確になった。これらをすべて設定ファイルとコマンド手順へ落とし込んだことで、記事の再現性を高めることができた。
+            </p>
+          </div>
         </section>
 
         <section id="conclusion">
           <h2>7. まとめ</h2>
           <p>
-            本実践では、Luanti サーバへ ContentDB からゲーム（Mineclonia）と実用 Mod（Areas, WorldEdit）を導入し、設定の体系化と運用手順の整備を行った。SQLite の破損リスクを避けるための「停止バックアップ＋ <code>trap</code> による安全な再起動制御」、および更新失敗時に即座に切り戻せる「旧フォルダ退避による更新フロー」を設計・検証したことで、第三者が同じ環境を再現し、安全に継続運用できる状態を実現できた。
+            本実践では、Luanti サーバへ ContentDB からゲーム（Mineclonia）と実用 Mod（Areas, WorldEdit）を導入し、設定の体系化と運用手順の整備を行った。SQLite の破損リスクを避けるための「停止バックアップ＋ <code>trap</code> による安全な再起動制御」、および更新失敗時に即座に切り戻せる「旧フォルダ退避による更新フロー」を設計・検証した。
+          </p>
+          <p>
+            さらに、相互の接続テスト・再現検証で実際に遭遇したポート開放の取り違え、パス・所有権のズレ、一般プレイヤー権限での Mod 設定の不備をすべて手順と設定例にフィードバックしたことで、第三者が同じ手順をたどって確実に同じ環境へ到達し、安全に継続運用できる記事として仕上げることができた。
           </p>
           <h3>今後の発展方向</h3>
           <ul>
