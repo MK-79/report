@@ -16,7 +16,7 @@
         <span class="badge verified">実機構築・復旧検証済み</span>
       </div>
       <h1>Ubuntu 24.04 LTS 上の Luanti（Minetest）サーバに「Draconis」を導入し、自動バックアップ・災害復旧まで構築する方法</h1>
-      <p class="lead">標準パッケージ版サーバへの大型ドラゴン Mod 導入から、WSL2 ネットワーク越しのクライアント接続、<code>cron</code> による世代管理付き自動バックアップ、ワールド消失からのリストア検証までを一貫して解説します。</p>
+      <p class="lead">標準パッケージ版サーバへの大型ドラゴン Mod 導入から、クライアント接続と世代管理付き自動バックアップからワールド消失時の復旧作業までを解説します。</p>
     </header>
 
     <nav class="toc" aria-label="目次">
@@ -37,9 +37,9 @@
     <!-- 1. 概要 -->
     <section id="section-overview" class="card">
       <h2>1. 概要と構築のねらい</h2>
-      <p>オープンソースのボクセルサンドボックスエンジンである <strong>Luanti（旧 Minetest）</strong> は、Mod を組み合わせることでマルチプレイ環境を自由に拡張できます。本記事では、Ubuntu 24.04 LTS の標準リポジトリから導入できる <code>minetest-server</code>（バージョン 5.6.1）をベースに、大型ドラゴンを追加する人気 Mod <strong>「Draconis」</strong>（作者：ElCeejo）を導入する手順をまとめました。</p>
+      <p>本記事では、Ubuntu 24.04 LTS の標準リポジトリから導入できる <code>minetest-server</code>（バージョン 5.6.1）をベースに、大型ドラゴンを追加する人気 Mod <strong>「Draconis」</strong>（作者：ElCeejo）を導入する手順をまとめました。</p>
       <p>Draconis を導入すると、ワールド内にファイアドラゴンやアイスドラゴン、ドラゴンの巣が生成され、討伐・卵の孵化・手懐け・騎乗飛行や強力なドラゴンスチール装備のクラフトが可能になります。一方で、ドラゴンは強力なブレス攻撃によって周囲の地形やプレイヤーの建築物を大規模に破壊する特性を持ちます。</p>
-      <p>そのため本構築では、単に Mod を導入して起動するだけでなく、<strong>「SQLite データベースの整合性を保った定期自動バックアップ（世代管理付き）」</strong> と <strong>「データ消失・破壊発生時の確実なリストア手順」</strong> までをセットで実装し、実機上で一連の動作を検証しています。</p>
+      <p>そのため本記事では、単に Mod を導入して起動するだけでなく、<strong>「SQLite データベースの整合性を保った定期自動バックアップ（世代管理付き）」</strong> と <strong>「データ消失・破壊発生時の復旧手順」</strong> までをセットで実装し、BYODで一連の動作を検証しています。</p>
     </section>
 
     <!-- 2. 前提環境 -->
@@ -103,7 +103,7 @@
 
       <div class="callout info">
         <span class="callout-title">ベースゲーム選定に関する補足</span>
-        Ubuntu 24.04 標準パッケージの <code>5.6.1</code> では、Minetest 5.9.0 以降の新規 API（<code>register_mapgen_script</code> 等）を要求する最新ゲーム（Mineclonia 等）は起動時に <code>ModError</code> で停止します。標準同梱の <code>minetest</code>（Minetest Game）と Draconis 2.0 の組み合わせであれば、パッケージを追加変更することなく安定稼働します。
+        Ubuntu 24.04 標準パッケージの <code>5.6.1</code> では、Minetest 5.9.0 以降の新規 API（<code>register_mapgen_script</code> 等）を要求する最新ゲーム（Mineclonia 等）は起動時に <code>ModError</code> で停止します。（他テーマの検証時にBYODで発生した）しかし、標準同梱の <code>minetest</code>（Minetest Game）と Draconis 2.0 の組み合わせであれば、パッケージを追加変更しなくても安定稼働します。
       </div>
     </section>
 
@@ -174,7 +174,7 @@ sudo chown Debian-minetest:games /var/games/minetest-server/.minetest/worlds/dra
       </div>
 
       <h3><span class="step-num">2-2</span> <code>/etc/minetest/minetest.conf</code> へのマルチプレイ・管理者設定</h3>
-      <p>UDP ポート <code>30000</code> の指定や、ゲーム内で検証コマンドを実行するための管理者プレイヤー名（例：<code>MK</code>）を設定します。</p>
+      <p>UDP ポート <code>30000</code> の指定や、ゲーム内で検証コマンドを実行するための管理者プレイヤー名（例：<code>player</code>）を設定します。</p>
       <div class="code-wrapper">
         <div class="code-header"><span>bash</span><button class="copy-btn" onclick="copyCode(this)">コピー</button></div>
         <pre><code>sudo tee -a /etc/minetest/minetest.conf > /dev/null << 'EOF'
@@ -186,7 +186,7 @@ port = 30000
 max_users = 15
 default_privs = interact, shout
 enable_pvp = false
-name = MK
+name = player
 EOF</code></pre>
       </div>
 
@@ -231,7 +231,7 @@ hostname -I</code></pre>
       </div>
       <ul>
         <li><code>ss -ulnp</code> で <code>UNCONN ... 0.0.0.0:30000</code> が表示されていれば待ち受け正常です。</li>
-        <li>Windows 側の Luanti クライアント「ゲームに参加」タブにて、アドレスに <code>hostname -I</code> で表示された <code>172.x.x.x</code>、ポートに <code>30000</code>、ユーザー名に <code>MK</code> を入力して接続します。</li>
+        <li>Windows 側の Luanti クライアント「ゲームに参加」タブにて、アドレスに <code>hostname -I</code> で表示された <code>172.x.x.x</code>、ポートに <code>30000</code>、ユーザー名に <code>player</code> を入力して接続します。</li>
       </ul>
 
       <h3><span class="step-num">3-2</span> ゲーム内チャットコマンドによる Mod・アイテム確認</h3>
@@ -314,7 +314,7 @@ cat /var/log/luanti/backup.log</code></pre>
 
       <div class="callout warn">
         <span class="callout-title">リストア時の重要ポイント</span>
-        アーカイブを <code>root</code> 権限で展開するとファイル所有者が <code>root:root</code> になり、<code>Debian-minetest</code> プロセスが SQLite DB に書き込めずクラッシュします。復元後は必ず <code>chown -R Debian-minetest:games</code> を実行してください。
+        アーカイブを <code>root</code> 権限で展開するとファイル所有者が <code>root:root</code> になり、<code>Debian-minetest</code> プロセスが SQLite DB に書き込めずクラッシュします。復元後は必ず <code>chown -R Debian-minetest:games</code> を実行するのを忘れないでください。
       </div>
 
       <h3><span class="step-num">5-1</span> 障害の再現（ワールドデータの削除）</h3>
